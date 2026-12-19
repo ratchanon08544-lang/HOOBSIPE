@@ -14,6 +14,7 @@ local stuckT,lastPos,lastPress,boxPressCount,lastScan,lastDropPos,moveAt,pathTok
 local arrivedDrop,dropDoneAt,goneSince,dropSawPrompt,dropFromShelf = nil,nil,nil,nil,false,false
 local boxesHeld,peakSeen,extraTries,jobTries = 0,0,0,0
 local jobNeed = 1
+local sprintOn,shiftDown = true,false
 local wantBank,bankAuto,bankBusy,bankCooldown,money,lastMoney,moneyAt,jobCache,jobAt = false,false,false,0,0,0,tick(),false,0
 local doors,prompts,origHold = {},{},{}
 local bought,detectWorks,tradeBusy,buyTries,dollyTarget,ownSrc,dAt,dNeed = {},{},false,0,nil,"",0,nil
@@ -174,20 +175,77 @@ local function findDropPrompt(pPos,tPos)
 	end
 	return best
 end
+local function knownSpots()
+	local t={CFG.Box1Pos,CFG.Box2Pos,CFG.JobPos,CFG.BankPos1,CFG.BankPos2,CFG.AtmPos}
+	for _,d in ipairs(CFG.Dollies) do if d.pos then t[#t+1]=d.pos end end
+	return t
+end
+-- ป้ายที่เกมแปะไว้ (BillboardGui ที่เปิดอยู่ และไม่ใช่ป้ายชื่อบนตัวคน)
+local function markers()
+	local out,known={},knownSpots()
+	local function add(bg)
+		if not bg.Enabled then return end
+		local root=bg.Adornee or bg.Parent; local pos=root and instPos(root); if not pos then return end
+		local mdl=root:IsA("Model") and root or root:FindFirstAncestorOfClass("Model")
+		if mdl and mdl:FindFirstChildOfClass("Humanoid") then return end
+		local txt=""
+		for _,t in ipairs(bg:GetDescendants()) do
+			if (t:IsA("TextLabel") or t:IsA("TextButton")) and t.Text~="" and labelActive(t) then txt=txt.." "..clean(t.Text) end
+		end
+		if txt=="" then return end
+		for _,k in ipairs(known) do if (pos-k).Magnitude<=12 then return end end
+		out[#out+1]={bg=bg,root=root,pos=pos,text=txt}
+	end
+	for _,d in ipairs(workspace:GetDescendants()) do if d:IsA("BillboardGui") then add(d) end end
+	for _,g in ipairs(player.PlayerGui:GetChildren()) do if g:IsA("BillboardGui") and g.Adornee then add(g) end end
+	return out
+end
+local badWords={"storeroom","store room","bank","atm","dolly","job"}
+local function dropRank(text,carrying)
+	if text:find("shelf",1,true) or text:find("shelves",1,true) or text:find("ชั้นวาง",1,true) then return 1 end
+	for _,w in ipairs(badWords) do if text:find(w,1,true) then return nil end end
+	for _,k in ipairs({"stock","place","deliver","วาง","ส่งของ","ส่งกล่อง"}) do if text:find(k,1,true) then return 2 end end
+	if carrying and text:find("%d+%s*m%f[%A]") then return 3 end
+end
+local lastLogKey
 local function findShelf(pPos,allowNear)
-	local best,bestD,bestPr
-	for _,r in ipairs({player.PlayerGui,workspace}) do for _,d in ipairs(r:GetDescendants()) do
-		if d:IsA("TextLabel") and (d.Text:lower():find("shelf") or d.Text:find("ชั้นวางของ")) and labelActive(d) then
-			local bg=d:FindFirstAncestorOfClass("BillboardGui"); local root=bg and (bg.Adornee or bg.Parent); local pos=root and instPos(root)
-			if pos and (pos-CFG.Box1Pos).Magnitude>12 and (pos-CFG.Box2Pos).Magnitude>12 and (pos-CFG.JobPos).Magnitude>12 then
-				local pr=snapPrompt(root,pos)
-				local tpos=(pr and instPos(pr.Parent)) or pos
-				local dd=(tpos-pPos).Magnitude
-				if not (lastDropPos and flat(tpos,lastDropPos)<6) and (allowNear or dd>3) and dd<(bestD or math.huge) then best,bestD,bestPr=tpos,dd,pr end
+	local best,bestS,bestPr,bestInfo
+	local carrying=countCarried()>0
+	for _,m in ipairs(markers()) do
+		local rk=dropRank(m.text,carrying)
+		if rk then
+			local pr=snapPrompt(m.root,m.pos)
+			local tpos=(pr and instPos(pr.Parent)) or m.pos
+			local dd=(tpos-pPos).Magnitude
+			if not (lastDropPos and flat(tpos,lastDropPos)<6) and (allowNear or dd>3) then
+				local live=pr and dropText(pr)
+				local sc=rk*10000+(live and 0 or 3000)+dd
+				if not bestS or sc<bestS then best,bestS,bestPr,bestInfo=tpos,sc,pr,{rank=rk,text=m.text,bg=m.bg,pr=pr} end
 			end
 		end
-	end end
+	end
+	if bestInfo and lastLogKey~=bestInfo.bg then
+		lastLogKey=bestInfo.bg
+		warn(("[AF] drop target rank%d '%s' bg=%s prompt=%s"):format(bestInfo.rank,bestInfo.text,bestInfo.bg:GetFullName(),
+			bestInfo.pr and (bestInfo.pr:GetFullName().." ["..bestInfo.pr.ActionText.."/"..bestInfo.pr.ObjectText.."]") or "none"))
+	end
 	return best and V3(best.X,pPos.Y,best.Z), bestPr
+end
+-- รายงานสิ่งที่สคริปเห็นรอบตัว (ปุ่มคัดลอกใน UI)
+local function dropReport()
+	local _,hrp=getChar(); local pp=hrp and hrp.Position or V3(0,0,0)
+	local L={"[AF REPORT] carrying="..countCarried().." state="..tostring(state).." target="..tostring(targetPos)}
+	local ms=markers(); table.sort(ms,function(a,b) return (a.pos-pp).Magnitude<(b.pos-pp).Magnitude end)
+	for i=1,math.min(#ms,12) do local m=ms[i]
+		L[#L+1]=("M%d %.0fm rank=%s '%s' bg=%s root=%s"):format(i,(m.pos-pp).Magnitude,tostring(dropRank(m.text,true)),m.text,m.bg:GetFullName(),m.root:GetFullName())
+	end
+	local ps={}
+	for _,pr in ipairs(prompts) do local pos=pr.Parent and pr:IsDescendantOf(workspace) and instPos(pr.Parent); if pos then ps[#ps+1]={pr=pr,d=(pos-pp).Magnitude} end end
+	table.sort(ps,function(a,b) return a.d<b.d end)
+	for i=1,math.min(#ps,10) do local e=ps[i]
+		L[#L+1]=("P%d %.0fm en=%s hold=%s '%s'/'%s' %s"):format(i,e.d,tostring(e.pr.Enabled),tostring(origHold[e.pr] or e.pr.HoldDuration),e.pr.ActionText,e.pr.ObjectText,e.pr:GetFullName())
+	end
+	return table.concat(L,"\n")
 end
 local function drawDots(sPos,wps)
 	trail:ClearAllChildren(); local prev,acc=sPos,0
@@ -376,10 +434,21 @@ toggle("ซื้อรถเข็น",buyOn,function(v)
 	dAt=0
 	if running and not v and (state=="GO_ATM" or state=="GO_SHOP") then dollyTarget,tradeBusy=nil,false; goNext("GO_JOB",nil,0.1) end
 end)
+toggle("วิ่ง (Shift)",function() return sprintOn end,function(v) sprintOn=v end)
 section("ตั้งค่า")
 numBox("ฝากเมื่อเงิน ≥","BankTh")
 numBox("รับงานตอนเข้าแมพ (รอบ)","JobHoldsFirst")
 numBox("รับงานหลังตาย (รอบ)","JobHolds")
+do
+	local r=row(34)
+	local b=mk("TextButton",{Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,Text="คัดลอกข้อมูลจุดวาง (ส่งให้ผู้ช่วย)",TextColor3=SUB,TextSize=11,Parent=r})
+	b.MouseButton1Click:Connect(function()
+		local txt=dropReport(); warn(txt)
+		local cp=setclipboard or toclipboard; local ok=cp and pcall(cp,txt)
+		b.Text=ok and "✓ คัดลอกแล้ว" or "พิมพ์ไว้ใน Console แล้ว"
+		task.delay(2,function() b.Text="คัดลอกข้อมูลจุดวาง (ส่งให้ผู้ช่วย)" end)
+	end)
+end
 
 local function syncUI()
 	local m=CFG.CarryModes[boxMode]
@@ -397,6 +466,17 @@ local tgui=mk("ScreenGui",{Name="ISoGodToggle",ResetOnSpawn=false,IgnoreGuiInset
 local tgl=mk("TextButton",{Size=UDim2.fromOffset(108,30),AnchorPoint=Vector2.new(0.5,0),Position=UDim2.new(0.5,0,0,6),BackgroundColor3=BG,Text="I SO GOD",TextSize=13,Parent=tgui},9)
 local tstroke=stroke(tgl,ON,1.5)
 tgl.MouseButton1Click:Connect(function() frame.Visible=not frame.Visible; tstroke.Color=frame.Visible and ON or OFF end)
+local function setShift(v)
+	if v==shiftDown then return end; shiftDown=v
+	pcall(function() VIM:SendKeyEvent(v,Enum.KeyCode.LeftShift,false,game) end)
+end
+task.spawn(function()
+	while task.wait(0.15) do
+		local want = sprintOn and running and targetPos and state~="IDLE" and state~="RESPAWN" and not advancing and not backing
+		if want then local _,hrp=getChar(); want = hrp and flat(targetPos,hrp.Position)>CFG.ArriveDist+1 end
+		setShift(want and true or false)
+	end
+end)
 local function onDeath() resetCarry(); if running then state,targetPos,waypoints,needRestart = "RESPAWN",nil,{},true end; trail:ClearAllChildren() end
 local function onChar(char) resetCarry(); needRestart=running
 local hum=char:WaitForChild("Humanoid",10); if hum then hum.Died:Connect(onDeath) end end
@@ -456,7 +536,7 @@ RunService.Heartbeat:Connect(function(dt)
 	if not running or not targetPos then return end
 	local c,hrp,hum = getChar(); if not c then return end
 	local cur=hrp.Position; local dist=flat(targetPos,cur)
-	hum.WalkSpeed = CFG.WalkSpeed
+	hum.WalkSpeed = (sprintOn and shiftDown) and math.max(hum.WalkSpeed,CFG.WalkSpeed) or CFG.WalkSpeed
 	if backing then return end
 	if pathing or tick()<moveAt then hum:MoveTo(cur); return end
 	if state=="GO_DROP" and not dropDoneAt and not advancing and (dist>CFG.ArriveDist or not dropFromShelf) and (tick()-lastScan)>=0.5 then
